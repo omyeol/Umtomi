@@ -1,3 +1,19 @@
+# Android 5.15.8 & iOS 5.4.11 (Multi-tab Reader Fix & Current-Page Windowed Loading)
+
+- Fixed multi-tab reader stalls, image loading freezes, and tab-switch malfunctions on both iOS and Android (`2f4248e`):
+  - iOS (`umtomi/ios/Umtomi/HitomiService.swift`, `AppStore.swift`, `Views.swift`, `UmtomiTests/ReaderWindowTests.swift`, `project.yml` `5.4.11` / build `13`):
+    - Removed unbounded `retainedImageCache`, priced `imageCache` (`NSCache`, 120 MB / 40 items) by true decoded bitmap byte cost (`bytesPerRow * height`) with `UIApplication.didReceiveMemoryWarningNotification` eviction, bounded `imageDataCache` (96 MB / 400 items), switched `decodedImage` to off-main `preparingForDisplay()`, and tightened `URLSession` timeouts (25s/45s, `httpMaximumConnectionsPerHost = 6`).
+    - Replaced `HitomiImageTaskCache` with a reference-counted, `withTaskCancellationHandler`-backed actor so caller cancellation immediately throws `CancellationError` and cancels the underlying network download when the last waiter leaves.
+    - Switched both vertical and paged readers to forward-biased windowed loading around the currently viewed page (`AppStore.readerWindowOrder`, default `[-4...+8]`, max concurrency 3, evicting off-screen `UIImageView.image` outside `[-6...+12]`; paged mode mounts only `±2` and prefetches `[-3...+6]`).
+    - Added `ZoomableVerticalReaderScrollView.dismantleUIView`, `isRestoringScrollPosition` + `generation` guards to prevent tab-switch scroll-to-0 clobbering, fixed `CancellationError` / `URLError.cancelled` handling in `RemoteImageView` and `ensureReaderTabLoaded`, added throttled `gg.js` URL refresh (`refreshReaderTabURLIfNeeded`), and added per-page tap-to-retry (`↻`) plus retry button on error.
+  - Android (`umtomi/app/src/main/java/xyz/sabok/umtomi/util/LastReadPages.kt`, `services/DownloadService.kt`, `ui/ReaderActivity.kt`, `adapters/ReaderAdapter.kt`, `test/.../PortParityTest.kt`, `app/build.gradle.kts` `5.15.8` / `108`):
+    - Added `LastReadPages.readerWindowOrder` and serialized `DownloadService.loadWindow` (`[-4...+8]` around active page): cancels out-of-window calls and inactive transient reader tabs without touching explicit offline downloads (`fullDownloadGalleries` + `DownloadManager.getDownloadFolder`).
+    - Fixed `DownloadService` OkHttp retry interceptor to abort immediately when `chain.call().isCanceled` and close unsuccessful responses; updated `ReaderAdapter` to render already-cached pages immediately.
+- Verification & Artifacts:
+  - Android `.\umtomi\Build-Android.ps1 -Test` passed (`assembleDebug`, `lintDebug`, 25 JVM unit tests across 8 suites with 0 failures/errors/skipped). `E:\DEV\CODEX\Umtomi\artifacts\Umtomi-v5.15.8.apk` and `C:\Users\peopl\OneDrive\DEV\APK\Umtomi-v5.15.8.apk` match (`21,559,864` bytes, SHA-256 `f331d74eefd958641cf61fecb2f0219e49b1162b5566d23af5f81eb9125bedec`). Published `https://github.com/omyeol/Umtomi/releases/tag/v5.15.8` (`latest`, verified unauthenticated).
+  - iOS GitHub Actions (`https://github.com/omyeol/Umtomi/actions/runs/47339814668`) succeeded; `E:\DEV\CODEX\Umtomi\artifacts\Umtomi-iOS-5.4.11.ipa` verified (`3,503,222` bytes, ZIP CRC ok, `xyz.sabok.umtomi` / `5.4.11` / `13`, SHA-256 `7453bf0901417ac044362a624e8e938ed443dc39e050a0b1f88d024e991c31aa`). Published `https://github.com/omyeol/Umtomi/releases/tag/ios-v5.4.11` and verified `https://raw.githubusercontent.com/omyeol/Umtomi/main/livecontainer.json` (`eb29bfe`).
+  - Remaining physical-device verification: test opening 5+ galleries simultaneously, rapid scrolling, tab switching, and idle-tab resume on real iOS (5.4.11) and Android (5.15.8) hardware.
+
 # Android 5.15.7 & iOS 5.4.10 (New Umtomi App Icon)
 
 - Replaced the Umtomi launcher and feed icons with the new 3D gradient U emblem (`1137915`):
