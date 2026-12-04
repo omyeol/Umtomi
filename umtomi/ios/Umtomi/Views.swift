@@ -2162,7 +2162,6 @@ struct ReaderView: View {
     @State private var isJumpPresented = false
     @State private var captureStart: Int?
     @State private var singlePage = false
-    @State private var prefetchTask: Task<Void, Never>?
 
     private let service = HitomiService.shared
 
@@ -2175,11 +2174,18 @@ struct ReaderView: View {
                         .foregroundStyle(.secondary)
                 }
             } else if let errorMessage {
-                ContentUnavailableView(
-                    "Gallery Not Available",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text(errorMessage)
-                )
+                ContentUnavailableView {
+                    Label("Gallery Not Available", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(errorMessage)
+                } actions: {
+                    Button("Retry") {
+                        Task {
+                            await store.ensureReaderTabLoaded(tabID, forceRetry: true)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             } else if pages.isEmpty {
                 ContentUnavailableView(
                     "No Pages",
@@ -2190,12 +2196,16 @@ struct ReaderView: View {
                 if store.settings.readerMode == .verticalScroll && !singlePage {
                     GeometryReader { proxy in
                         VerticalReaderView(
+                            tabID: tabID,
                             pages: pages,
                             viewportWidth: proxy.size.width,
                             viewportHeight: proxy.size.height,
                             selectedPage: selectedPageBinding,
                             scrollPosition: scrollPositionBinding,
-                            loadOrder: store.readerPrefetchPageOrder(for: tabID),
+                            anchorPage: store.readerActiveAnchor(for: tabID),
+                            onRefreshURL: { pageIndex in
+                                await store.refreshReaderTabURLIfNeeded(tabID, pageIndex: pageIndex)
+                            },
                             onToggleChrome: toggleReaderChrome
                         )
                     }
@@ -2206,6 +2216,9 @@ struct ReaderView: View {
                             viewportSize: proxy.size,
                             rightToLeft: singlePage ? store.settings.rightToLeft : usesRightToLeftPageOrder,
                             selectedPage: selectedPageBinding,
+                            onRefreshURL: { pageIndex in
+                                await store.refreshReaderTabURLIfNeeded(tabID, pageIndex: pageIndex)
+                            },
                             onToggleChrome: toggleReaderChrome
                         )
                     }
@@ -2279,23 +2292,16 @@ struct ReaderView: View {
             await store.ensureReaderTabLoaded(tabID)
         }
         .task(id: prefetchTaskKey) {
-            prefetchTask?.cancel()
-
             guard !pages.isEmpty else {
                 return
             }
 
-            guard store.settings.readerMode != .verticalScroll else {
+            guard store.settings.readerMode != .verticalScroll || singlePage else {
                 return
             }
 
-            let urls = store.readerPrefetchURLs(for: tabID)
-            prefetchTask = Task(priority: .utility) {
-                await service.prefetchImageData(for: urls)
-            }
-        }
-        .onDisappear {
-            prefetchTask?.cancel()
+            let urls = store.readerPrefetchURLs(for: tabID, before: 3, after: 6)
+            await service.prefetchImageData(for: urls, maxConcurrent: 3)
         }
         .alert("Resume Reading", isPresented: resumePromptBinding) {
             Button(store.localized("Yes")) {
@@ -2393,8 +2399,8 @@ struct ReaderView: View {
     }
 
     private var prefetchTaskKey: String {
-        let orderKey = store.readerPrefetchPageOrder(for: tabID).map(String.init).joined(separator: ",")
-        return "\(tabID.uuidString)|\(store.settings.readerMode.rawValue)|\(orderKey)|\(pages.count)"
+        let anchor = store.readerActiveAnchor(for: tabID)
+        return "\(tabID.uuidString)|\(store.settings.readerMode.rawValue)|\(singlePage)|\(anchor)|\(pages.count)"
     }
 
     private func toggleReaderChrome() {
@@ -2409,14 +2415,20 @@ struct PagedReaderView: View {
     let viewportSize: CGSize
     let rightToLeft: Bool
     @Binding var selectedPage: Int
+    let onRefreshURL: (Int) async -> URL?
     let onToggleChrome: () -> Void
 
     var body: some View {
         TabView(selection: $selectedPage) {
             ForEach(pages) { page in
-                PagedReaderPageView(page: page, viewportSize: viewportSize)
-                    .scaleEffect(x: rightToLeft ? -1 : 1, y: 1)
-                    .tag(page.id)
+                PagedReaderPageView(
+                    page: page,
+                    viewportSize: viewportSize,
+                    isNearVisible: abs(page.id - selectedPage) <= 2,
+                    onRefreshURL: { await onRefreshURL(page.id) }
+                )
+                .scaleEffect(x: rightToLeft ? -1 : 1, y: 1)
+                .tag(page.id)
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .automatic))
@@ -2433,13 +2445,22 @@ struct PagedReaderView: View {
 struct PagedReaderPageView: View {
     let page: ReaderPage
     let viewportSize: CGSize
+    let isNearVisible: Bool
+    let onRefreshURL: () async -> URL?
 
     var body: some View {
-        ZoomableReaderImage(
-            page: page,
-            baseWidth: viewportSize.width,
-            containerHeight: viewportSize.height
-        )
+        Group {
+            if isNearVisible {
+                ZoomableReaderImage(
+                    page: page,
+                    baseWidth: viewportSize.width,
+                    containerHeight: viewportSize.height,
+                    onRefreshURL: onRefreshURL
+                )
+            } else {
+                Color.black
+            }
+        }
         .frame(maxWidth: .infinity, minHeight: viewportSize.height)
         .padding(.vertical, 20)
         .background(Color.black)
@@ -2447,21 +2468,25 @@ struct PagedReaderPageView: View {
 }
 
 struct VerticalReaderView: View {
+    let tabID: UUID
     let pages: [ReaderPage]
     let viewportWidth: CGFloat
     let viewportHeight: CGFloat
     @Binding var selectedPage: Int
     @Binding var scrollPosition: Int?
-    let loadOrder: [Int]
+    let anchorPage: Int
+    let onRefreshURL: (Int) async -> URL?
     let onToggleChrome: () -> Void
 
     var body: some View {
         ZoomableVerticalReaderScrollView(
+            tabID: tabID,
             pages: pages,
             viewportWidth: viewportWidth,
             selectedPage: $selectedPage,
             scrollPosition: $scrollPosition,
-            loadOrder: loadOrder,
+            anchorPage: anchorPage,
+            onRefreshURL: onRefreshURL,
             onToggleChrome: onToggleChrome
         )
         .background(Color.black)
@@ -2469,17 +2494,20 @@ struct VerticalReaderView: View {
 }
 
 struct ZoomableVerticalReaderScrollView: UIViewRepresentable {
+    let tabID: UUID
     let pages: [ReaderPage]
     let viewportWidth: CGFloat
     @Binding var selectedPage: Int
     @Binding var scrollPosition: Int?
-    let loadOrder: [Int]
+    let anchorPage: Int
+    let onRefreshURL: (Int) async -> URL?
     let onToggleChrome: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             selectedPage: $selectedPage,
             scrollPosition: $scrollPosition,
+            onRefreshURL: onRefreshURL,
             onToggleChrome: onToggleChrome
         )
     }
@@ -2507,7 +2535,7 @@ struct ZoomableVerticalReaderScrollView: UIViewRepresentable {
             contentView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor)
         ])
 
-        let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
+        let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
         tapGesture.cancelsTouchesInView = false
         scrollView.addGestureRecognizer(tapGesture)
 
@@ -2517,32 +2545,67 @@ struct ZoomableVerticalReaderScrollView: UIViewRepresentable {
     func updateUIView(_ uiView: UIScrollView, context: Context) {
         context.coordinator.selectedPageBinding = $selectedPage
         context.coordinator.scrollPositionBinding = $scrollPosition
+        context.coordinator.onRefreshURL = onRefreshURL
         context.coordinator.onToggleChrome = onToggleChrome
-        context.coordinator.update(pages: pages, viewportWidth: viewportWidth, scrollView: uiView, loadOrder: loadOrder)
+        context.coordinator.update(
+            tabID: tabID,
+            pages: pages,
+            viewportWidth: viewportWidth,
+            scrollView: uiView,
+            anchorPage: anchorPage
+        )
+    }
+
+    static func dismantleUIView(_ uiView: UIScrollView, coordinator: Coordinator) {
+        uiView.delegate = nil
+        coordinator.tearDown()
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
+        private struct PageSlot {
+            let imageView: UIImageView
+            let spinner: UIActivityIndicatorView
+            let retryLabel: UILabel
+            var loadedURL: URL?
+        }
+
+        private static let loadBefore = 4
+        private static let loadAfter = 8
+        private static let retainBefore = 6
+        private static let retainAfter = 12
+        private static let maxConcurrentLoads = 3
+
         var selectedPageBinding: Binding<Int>
         var scrollPositionBinding: Binding<Int?>
+        var onRefreshURL: (Int) async -> URL?
         var onToggleChrome: () -> Void
 
         let contentView = UIView()
         private let stackView = UIStackView()
         private let service = HitomiService.shared
 
-        private var imageViews: [UIImageView] = []
+        private var pageSlots: [PageSlot] = []
+        private var currentTabID: UUID?
+        private var currentPages: [ReaderPage] = []
         private var pageIDs: [Int] = []
         private var basePageOffsets: [CGFloat] = []
         private var basePageHeights: [CGFloat] = []
         private var lastViewportWidth: CGFloat = 0
-        private var lastLoadOrder: [Int] = []
-        private var loadTask: Task<Void, Never>?
-        private var priorityLoadTask: Task<Void, Never>?
-        private var priorityLoadingPageID: Int?
+        private var activeCenterPage: Int = 0
+        private var isRestoringScrollPosition = false
+        private var generation = UUID()
+        private var activePageTasks: [Int: Task<Void, Never>] = [:]
+        private var failedPages: Set<Int> = []
 
-        init(selectedPage: Binding<Int>, scrollPosition: Binding<Int?>, onToggleChrome: @escaping () -> Void) {
+        init(
+            selectedPage: Binding<Int>,
+            scrollPosition: Binding<Int?>,
+            onRefreshURL: @escaping (Int) async -> URL?,
+            onToggleChrome: @escaping () -> Void
+        ) {
             selectedPageBinding = selectedPage
             scrollPositionBinding = scrollPosition
+            self.onRefreshURL = onRefreshURL
             self.onToggleChrome = onToggleChrome
             super.init()
 
@@ -2566,53 +2629,94 @@ struct ZoomableVerticalReaderScrollView: UIViewRepresentable {
         }
 
         deinit {
-            loadTask?.cancel()
-            priorityLoadTask?.cancel()
+            tearDown()
         }
 
-        func update(pages: [ReaderPage], viewportWidth: CGFloat, scrollView: UIScrollView, loadOrder: [Int]) {
+        func tearDown() {
+            generation = UUID()
+            for task in activePageTasks.values {
+                task.cancel()
+            }
+            activePageTasks.removeAll()
+            failedPages.removeAll()
+            for index in pageSlots.indices {
+                pageSlots[index].imageView.image = nil
+                pageSlots[index].loadedURL = nil
+                pageSlots[index].spinner.stopAnimating()
+                pageSlots[index].retryLabel.isHidden = true
+            }
+        }
+
+        func update(tabID: UUID, pages: [ReaderPage], viewportWidth: CGFloat, scrollView: UIScrollView, anchorPage: Int) {
             let newIDs = pages.map(\.id)
             let safeWidth = max(viewportWidth, 1)
-            let needsRebuild = newIDs != pageIDs || abs(lastViewportWidth - safeWidth) > 0.5
-            let priorityPage = scrollPositionBinding.wrappedValue ?? selectedPageBinding.wrappedValue
+            let needsRebuild = tabID != currentTabID || newIDs != pageIDs || abs(lastViewportWidth - safeWidth) > 0.5
+            let urlsChanged = !needsRebuild && currentPages.map(\.url) != pages.map(\.url)
+            let restoreTarget = min(
+                max(scrollPositionBinding.wrappedValue ?? selectedPageBinding.wrappedValue, 0),
+                max(pages.count - 1, 0)
+            )
+            let clampedAnchor = min(max(anchorPage, 0), max(pages.count - 1, 0))
+
+            currentTabID = tabID
+            currentPages = pages
 
             if needsRebuild {
+                isRestoringScrollPosition = true
                 rebuildPages(pages, viewportWidth: safeWidth)
-                beginLoadingImages(pages: pages, loadOrder: loadOrder)
                 scrollView.setZoomScale(1, animated: false)
                 scrollView.layoutIfNeeded()
+                scrollToPage(restoreTarget, in: scrollView, animated: false)
+                updateVisibleWindow(around: clampedAnchor)
 
+                let restoreGen = generation
                 DispatchQueue.main.async { [weak self, weak scrollView] in
-                    guard let self, let scrollView else {
+                    guard let self, let scrollView, self.generation == restoreGen else {
                         return
                     }
 
-                    if let targetPage = self.scrollPositionBinding.wrappedValue, pages.indices.contains(targetPage) {
-                        self.scrollToPage(targetPage, in: scrollView, animated: false)
+                    scrollView.layoutIfNeeded()
+                    let pendingTarget = self.scrollPositionBinding.wrappedValue ?? restoreTarget
+                    let bounded = min(max(pendingTarget, 0), max(self.currentPages.count - 1, 0))
+                    self.scrollToPage(bounded, in: scrollView, animated: false)
+                    if self.scrollPositionBinding.wrappedValue != nil {
                         self.scrollPositionBinding.wrappedValue = nil
-                    } else {
-                        let targetPage = min(max(self.selectedPageBinding.wrappedValue, 0), max(pages.count - 1, 0))
-                        self.scrollToPage(targetPage, in: scrollView, animated: false)
                     }
-
+                    self.isRestoringScrollPosition = false
                     self.updateSelectedPage(for: scrollView)
                 }
-            } else if loadOrder != lastLoadOrder {
-                beginLoadingImages(pages: pages, loadOrder: loadOrder)
             } else if let targetPage = scrollPositionBinding.wrappedValue, pages.indices.contains(targetPage) {
-                scrollToPage(targetPage, in: scrollView, animated: true)
+                isRestoringScrollPosition = true
+                scrollToPage(targetPage, in: scrollView, animated: false)
+                updateVisibleWindow(around: targetPage)
+                let restoreGen = generation
                 DispatchQueue.main.async { [weak self] in
-                    self?.scrollPositionBinding.wrappedValue = nil
+                    guard let self, self.generation == restoreGen else { return }
+                    self.scrollPositionBinding.wrappedValue = nil
+                    self.isRestoringScrollPosition = false
                 }
             } else {
-                updateSelectedPage(for: scrollView)
+                if urlsChanged {
+                    failedPages.removeAll()
+                }
+                if clampedAnchor != activeCenterPage || urlsChanged {
+                    updateVisibleWindow(around: clampedAnchor)
+                } else {
+                    schedulePendingWindowLoads()
+                }
             }
-
-            ensurePriorityPageLoaded(pages: pages, priorityPage: priorityPage)
         }
 
         @objc
-        func handleSingleTap() {
+        func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
+            if !basePageOffsets.isEmpty {
+                let point = recognizer.location(in: contentView)
+                if let tappedIndex = pageIndex(atBaseY: point.y), failedPages.contains(tappedIndex) {
+                    failedPages.remove(tappedIndex)
+                    updateVisibleWindow(around: activeCenterPage)
+                    return
+                }
+            }
             onToggleChrome()
         }
 
@@ -2621,22 +2725,29 @@ struct ZoomableVerticalReaderScrollView: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard !isRestoringScrollPosition else {
+                return
+            }
             updateSelectedPage(for: scrollView)
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            guard !isRestoringScrollPosition else {
+                return
+            }
             updateSelectedPage(for: scrollView)
         }
 
         private func rebuildPages(_ pages: [ReaderPage], viewportWidth: CGFloat) {
-            loadTask?.cancel()
+            tearDown()
+            generation = UUID()
 
             stackView.arrangedSubviews.forEach { subview in
                 stackView.removeArrangedSubview(subview)
                 subview.removeFromSuperview()
             }
 
-            imageViews = []
+            pageSlots = []
             pageIDs = pages.map(\.id)
             lastViewportWidth = viewportWidth
             basePageHeights = pages.map { viewportWidth / max($0.aspectRatio, 0.01) }
@@ -2648,7 +2759,7 @@ struct ZoomableVerticalReaderScrollView: UIViewRepresentable {
                 currentOffset += height
             }
 
-            for (index, page) in pages.enumerated() {
+            for page in pages {
                 let container = UIView()
                 container.translatesAutoresizingMaskIntoConstraints = false
                 container.backgroundColor = UIColor.black
@@ -2657,14 +2768,23 @@ struct ZoomableVerticalReaderScrollView: UIViewRepresentable {
                 imageView.translatesAutoresizingMaskIntoConstraints = false
                 imageView.contentMode = .scaleAspectFit
                 imageView.clipsToBounds = true
-                if let cachedImage = service.cachedImage(for: page.url) {
-                    imageView.image = cachedImage
-                    imageView.backgroundColor = .clear
-                } else {
-                    imageView.backgroundColor = UIColor(white: 0.03, alpha: 1)
-                }
+                imageView.backgroundColor = UIColor(white: 0.03, alpha: 1)
+
+                let spinner = UIActivityIndicatorView(style: .medium)
+                spinner.translatesAutoresizingMaskIntoConstraints = false
+                spinner.color = .secondaryLabel
+                spinner.hidesWhenStopped = true
+
+                let retryLabel = UILabel()
+                retryLabel.translatesAutoresizingMaskIntoConstraints = false
+                retryLabel.text = "↻"
+                retryLabel.font = .systemFont(ofSize: 28, weight: .medium)
+                retryLabel.textColor = .secondaryLabel
+                retryLabel.isHidden = true
 
                 container.addSubview(imageView)
+                container.addSubview(spinner)
+                container.addSubview(retryLabel)
                 stackView.addArrangedSubview(container)
 
                 NSLayoutConstraint.activate([
@@ -2672,133 +2792,182 @@ struct ZoomableVerticalReaderScrollView: UIViewRepresentable {
                     imageView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
                     imageView.topAnchor.constraint(equalTo: container.topAnchor),
                     imageView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                    spinner.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+                    spinner.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                    retryLabel.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+                    retryLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
                     container.heightAnchor.constraint(equalTo: container.widthAnchor, multiplier: 1 / max(page.aspectRatio, 0.01))
                 ])
 
-                if index < imageViews.count {
-                    imageViews[index] = imageView
-                } else {
-                    imageViews.append(imageView)
-                }
-            }
-
-        }
-
-        private func beginLoadingImages(pages: [ReaderPage], loadOrder: [Int]) {
-            loadTask?.cancel()
-            lastLoadOrder = loadOrder
-
-            loadTask = Task { [weak self] in
-                guard let self else {
-                    return
-                }
-
-                for index in loadOrder where pages.indices.contains(index) {
-                    guard !Task.isCancelled else {
-                        return
-                    }
-
-                    if let cachedImage = service.cachedImage(for: pages[index].url) {
-                        await MainActor.run {
-                            guard index < self.imageViews.count else {
-                                return
-                            }
-
-                            self.imageViews[index].image = cachedImage
-                            self.imageViews[index].backgroundColor = .clear
-                        }
-                        continue
-                    }
-
-                    let alreadyLoaded = await MainActor.run {
-                        index < self.imageViews.count && self.imageViews[index].image != nil
-                    }
-                    if alreadyLoaded {
-                        continue
-                    }
-
-                    do {
-                        let image = try await service.image(for: pages[index].url)
-                        await MainActor.run {
-                            guard index < self.imageViews.count else {
-                                return
-                            }
-
-                            self.imageViews[index].image = image
-                            self.imageViews[index].backgroundColor = .clear
-                        }
-                    } catch {
-                        await MainActor.run {
-                            guard index < self.imageViews.count else {
-                                return
-                            }
-
-                            self.imageViews[index].backgroundColor = UIColor(white: 0.03, alpha: 1)
-                        }
-                    }
-                }
+                pageSlots.append(PageSlot(imageView: imageView, spinner: spinner, retryLabel: retryLabel, loadedURL: nil))
             }
         }
 
-        private func ensurePriorityPageLoaded(pages: [ReaderPage], priorityPage: Int) {
-            guard pages.indices.contains(priorityPage),
-                  priorityPage < imageViews.count else {
-                priorityLoadTask?.cancel()
-                priorityLoadTask = nil
-                priorityLoadingPageID = nil
+        private func updateVisibleWindow(around center: Int) {
+            guard !currentPages.isEmpty, pageSlots.count == currentPages.count else {
                 return
             }
 
-            if imageViews[priorityPage].image != nil {
-                priorityLoadingPageID = nil
+            let boundedCenter = min(max(center, 0), currentPages.count - 1)
+            activeCenterPage = boundedCenter
+
+            let loadOrder = AppStore.readerWindowOrder(
+                pageCount: currentPages.count,
+                anchor: boundedCenter,
+                before: Self.loadBefore,
+                after: Self.loadAfter
+            )
+            let loadSet = Set(loadOrder)
+            let retainLower = max(boundedCenter - Self.retainBefore, 0)
+            let retainUpper = min(boundedCenter + Self.retainAfter, currentPages.count - 1)
+
+            // Cancel only downloads that fell outside the active window; keep in-window tasks running.
+            for (index, task) in activePageTasks where !loadSet.contains(index) {
+                task.cancel()
+                activePageTasks.removeValue(forKey: index)
+                if pageSlots.indices.contains(index) {
+                    pageSlots[index].spinner.stopAnimating()
+                }
+            }
+
+            // Release off-screen UIImage bitmaps far from the current page to keep RAM flat across tabs.
+            for index in pageSlots.indices where index < retainLower || index > retainUpper {
+                if pageSlots[index].imageView.image != nil {
+                    pageSlots[index].imageView.image = nil
+                    pageSlots[index].imageView.backgroundColor = UIColor(white: 0.03, alpha: 1)
+                    pageSlots[index].loadedURL = nil
+                }
+                pageSlots[index].spinner.stopAnimating()
+                pageSlots[index].retryLabel.isHidden = true
+                failedPages.remove(index)
+            }
+
+            // Immediately attach any already-cached images inside the active window.
+            for index in loadOrder {
+                let pageURL = currentPages[index].url
+                if pageSlots[index].loadedURL == pageURL && pageSlots[index].imageView.image != nil {
+                    continue
+                }
+                if let cached = service.cachedImage(for: pageURL) {
+                    pageSlots[index].imageView.image = cached
+                    pageSlots[index].imageView.backgroundColor = .clear
+                    pageSlots[index].loadedURL = pageURL
+                    pageSlots[index].spinner.stopAnimating()
+                    pageSlots[index].retryLabel.isHidden = true
+                    failedPages.remove(index)
+                }
+            }
+
+            schedulePendingWindowLoads()
+        }
+
+        private func schedulePendingWindowLoads() {
+            guard !currentPages.isEmpty, pageSlots.count == currentPages.count else {
                 return
             }
 
-            let page = pages[priorityPage]
-            if priorityLoadingPageID == page.id {
-                return
-            }
+            let loadOrder = AppStore.readerWindowOrder(
+                pageCount: currentPages.count,
+                anchor: activeCenterPage,
+                before: Self.loadBefore,
+                after: Self.loadAfter
+            )
 
-            priorityLoadTask?.cancel()
-            priorityLoadingPageID = page.id
-
-            priorityLoadTask = Task { [weak self] in
-                guard let self else {
-                    return
+            for index in loadOrder {
+                guard activePageTasks.count < Self.maxConcurrentLoads else {
+                    break
                 }
 
+                let pageURL = currentPages[index].url
+                if pageSlots[index].loadedURL == pageURL && pageSlots[index].imageView.image != nil {
+                    continue
+                }
+                if activePageTasks[index] != nil || failedPages.contains(index) {
+                    continue
+                }
+
+                startLoadingPage(at: index, initialURL: pageURL)
+            }
+        }
+
+        private func startLoadingPage(at index: Int, initialURL: URL) {
+            let currentGen = generation
+            pageSlots[index].retryLabel.isHidden = true
+            pageSlots[index].spinner.startAnimating()
+
+            let task = Task(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+
+                var targetURL = initialURL
                 var loadedImage: UIImage?
+                var wasCancelled = false
+
                 for attempt in 0..<2 {
-                    guard !Task.isCancelled else {
-                        return
+                    if Task.isCancelled {
+                        wasCancelled = true
+                        break
                     }
 
                     do {
-                        loadedImage = try await service.image(for: page.url)
+                        loadedImage = try await self.service.image(for: targetURL)
+                        break
+                    } catch is CancellationError {
+                        wasCancelled = true
                         break
                     } catch {
+                        if Task.isCancelled {
+                            wasCancelled = true
+                            break
+                        }
                         if attempt == 0 {
-                            try? await Task.sleep(nanoseconds: 300_000_000)
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            if Task.isCancelled {
+                                wasCancelled = true
+                                break
+                            }
+                            if let refreshed = await self.onRefreshURL(index) {
+                                targetURL = refreshed
+                            }
                         }
                     }
                 }
 
                 await MainActor.run {
-                    guard priorityPage < self.imageViews.count else {
-                        self.priorityLoadingPageID = nil
+                    guard self.generation == currentGen else {
+                        return
+                    }
+
+                    self.activePageTasks.removeValue(forKey: index)
+
+                    guard self.pageSlots.indices.contains(index) else {
+                        self.schedulePendingWindowLoads()
+                        return
+                    }
+
+                    self.pageSlots[index].spinner.stopAnimating()
+
+                    if wasCancelled {
+                        self.schedulePendingWindowLoads()
                         return
                     }
 
                     if let loadedImage {
-                        self.imageViews[priorityPage].image = loadedImage
-                        self.imageViews[priorityPage].backgroundColor = .clear
+                        self.pageSlots[index].imageView.image = loadedImage
+                        self.pageSlots[index].imageView.backgroundColor = .clear
+                        self.pageSlots[index].loadedURL = targetURL
+                        self.pageSlots[index].retryLabel.isHidden = true
+                        self.failedPages.remove(index)
                     } else {
-                        self.imageViews[priorityPage].backgroundColor = UIColor(white: 0.03, alpha: 1)
+                        self.pageSlots[index].imageView.backgroundColor = UIColor(white: 0.03, alpha: 1)
+                        self.pageSlots[index].retryLabel.isHidden = false
+                        self.failedPages.insert(index)
                     }
 
-                    self.priorityLoadingPageID = nil
+                    self.schedulePendingWindowLoads()
                 }
             }
+
+            activePageTasks[index] = task
         }
 
         private func scrollToPage(_ page: Int, in scrollView: UIScrollView, animated: Bool) {
@@ -2812,25 +2981,38 @@ struct ZoomableVerticalReaderScrollView: UIViewRepresentable {
             scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: boundedY), animated: animated)
         }
 
+        private func pageIndex(atBaseY baseY: CGFloat) -> Int? {
+            guard !basePageOffsets.isEmpty else {
+                return nil
+            }
+
+            for index in 0..<basePageOffsets.count {
+                let nextOffset = index + 1 < basePageOffsets.count ? basePageOffsets[index + 1] : .greatestFiniteMagnitude
+                if baseY >= basePageOffsets[index] && baseY < nextOffset {
+                    return index
+                }
+            }
+
+            return basePageOffsets.count - 1
+        }
+
         private func updateSelectedPage(for scrollView: UIScrollView) {
             guard !basePageOffsets.isEmpty else {
                 return
             }
 
             let baseVisibleY = (scrollView.contentOffset.y + max(scrollView.bounds.height * 0.2, 1)) / max(scrollView.zoomScale, 1)
-            var currentPage = 0
+            let currentPage = pageIndex(atBaseY: max(baseVisibleY, 0)) ?? 0
 
-            for index in 0..<basePageOffsets.count {
-                let nextOffset = index + 1 < basePageOffsets.count ? basePageOffsets[index + 1] : .greatestFiniteMagnitude
-                if baseVisibleY >= basePageOffsets[index] && baseVisibleY < nextOffset {
-                    currentPage = index
-                    break
-                }
+            if activeCenterPage != currentPage {
+                updateVisibleWindow(around: currentPage)
             }
 
             if selectedPageBinding.wrappedValue != currentPage {
+                let updateGen = generation
                 DispatchQueue.main.async { [weak self] in
-                    self?.selectedPageBinding.wrappedValue = currentPage
+                    guard let self, self.generation == updateGen, !self.isRestoringScrollPosition else { return }
+                    self.selectedPageBinding.wrappedValue = currentPage
                 }
             }
         }
@@ -2841,6 +3023,7 @@ struct ZoomableReaderImage: View {
     let page: ReaderPage
     let baseWidth: CGFloat
     let containerHeight: CGFloat
+    var onRefreshURL: (() async -> URL?)? = nil
 
     @State private var settledScale: CGFloat = 1
     @State private var settledOffset: CGSize = .zero
@@ -2889,7 +3072,8 @@ struct ZoomableReaderImage: View {
         RemoteImageView(
             url: page.url,
             contentMode: .fit,
-            expandsToContainer: false
+            expandsToContainer: false,
+            onRefreshURL: onRefreshURL
         )
         .aspectRatio(page.aspectRatio, contentMode: .fit)
         .frame(width: safeBaseWidth, height: safeContainerHeight)
@@ -3428,9 +3612,11 @@ struct RemoteImageView: View {
     let url: URL?
     let contentMode: ContentMode
     let expandsToContainer: Bool
+    var onRefreshURL: (() async -> URL?)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var phase: Phase = .loading
+    @State private var reloadToken = 0
 
     private let service = HitomiService.shared
 
@@ -3440,10 +3626,16 @@ struct RemoteImageView: View {
         case failure
     }
 
-    init(url: URL?, contentMode: ContentMode, expandsToContainer: Bool = true) {
+    init(
+        url: URL?,
+        contentMode: ContentMode,
+        expandsToContainer: Bool = true,
+        onRefreshURL: (() async -> URL?)? = nil
+    ) {
         self.url = url
         self.contentMode = contentMode
         self.expandsToContainer = expandsToContainer
+        self.onRefreshURL = onRefreshURL
 
         if let url,
            let cachedImage = HitomiService.shared.cachedImage(for: url) {
@@ -3453,6 +3645,10 @@ struct RemoteImageView: View {
         } else {
             _phase = State(initialValue: .loading)
         }
+    }
+
+    private var taskKey: String {
+        "\(url?.absoluteString ?? "nil")|\(reloadToken)"
     }
 
     var body: some View {
@@ -3481,35 +3677,65 @@ struct RemoteImageView: View {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(colorScheme == .dark ? Color(white: 0.06) : Color.secondary.opacity(0.12))
                     .overlay {
-                        Image(systemName: "photo")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
+                        Button {
+                            reloadToken += 1
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
             }
         }
-        .task(id: url) {
+        .task(id: taskKey) {
             await load()
         }
     }
 
     @MainActor
     private func load() async {
-        guard let url else {
+        guard var targetURL = url else {
             phase = .failure
             return
         }
 
-        if let cachedImage = service.cachedImage(for: url) {
+        if let cachedImage = service.cachedImage(for: targetURL) {
             phase = .success(Image(uiImage: cachedImage))
             return
         }
 
         phase = .loading
 
-        do {
-            let image = try await service.image(for: url)
-            phase = .success(Image(uiImage: image))
-        } catch {
+        for attempt in 0..<2 {
+            if Task.isCancelled {
+                return
+            }
+
+            do {
+                let image = try await service.image(for: targetURL)
+                guard !Task.isCancelled else { return }
+                phase = .success(Image(uiImage: image))
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                if Task.isCancelled {
+                    return
+                }
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    if Task.isCancelled {
+                        return
+                    }
+                    if let refreshed = await onRefreshURL?() {
+                        targetURL = refreshed
+                    }
+                }
+            }
+        }
+
+        if !Task.isCancelled {
             phase = .failure
         }
     }

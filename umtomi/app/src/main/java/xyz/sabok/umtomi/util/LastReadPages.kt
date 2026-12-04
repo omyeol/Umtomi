@@ -45,4 +45,24 @@ internal object LastReadPages {
         }
         return indices
     }
+
+    /** Forward-biased loading window around the currently viewed page, matching iOS AppStore.readerWindowOrder. */
+    fun readerWindowOrder(pageCount: Int, anchor: Int, before: Int = 4, after: Int = 8): List<Int> {
+        if (pageCount <= 0) return emptyList()
+        val boundedAnchor = anchor.coerceIn(0, pageCount - 1)
+        val lower = (boundedAnchor - before.coerceAtLeast(0)).coerceAtLeast(0)
+        val upper = (boundedAnchor + after.coerceAtLeast(0)).coerceAtMost(pageCount - 1)
+        val windowSize = upper - lower + 1
+        val indices = ArrayList<Int>(windowSize)
+        indices.add(boundedAnchor)
+        var distance = 1
+        while (indices.size < windowSize) {
+            val next = boundedAnchor + distance
+            if (next <= upper) indices.add(next)
+            val prev = boundedAnchor - distance
+            if (prev >= lower) indices.add(prev)
+            distance++
+        }
+        return indices
+    }
 }

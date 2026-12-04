@@ -103,6 +103,10 @@ private actor GGState {
     private var mappedValues: [Int: Int] = [:]
     private var bValue: String = ""
 
+    func invalidate() {
+        lastRefresh = nil
+    }
+
     func m(for key: Int, fetcher: @escaping () async throws -> String) async throws -> Int {
         try await refreshIfNeeded(fetcher: fetcher)
         return mappedValues[key] ?? defaultValue
@@ -162,26 +166,77 @@ private actor HitomiMetadataCache {
 }
 
 private actor HitomiImageTaskCache {
-    private var dataTasks: [URL: Task<Data, Error>] = [:]
+    private struct Entry {
+        let id: UUID
+        let task: Task<Data, Error>
+        var waiters: [UUID: CheckedContinuation<Data, Error>] = [:]
+    }
+
+    private var entries: [URL: Entry] = [:]
 
     func data(for url: URL, loader: @escaping @Sendable () async throws -> Data) async throws -> Data {
-        if let existingTask = dataTasks[url] {
-            return try await existingTask.value
+        try Task.checkCancellation()
+        let waiterID = UUID()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+
+                if var existing = entries[url] {
+                    existing.waiters[waiterID] = continuation
+                    entries[url] = existing
+                } else {
+                    let entryID = UUID()
+                    let task = Task.detached(priority: .userInitiated) { [weak self] in
+                        do {
+                            let data = try await loader()
+                            await self?.complete(url: url, entryID: entryID, result: .success(data))
+                            return data
+                        } catch {
+                            await self?.complete(url: url, entryID: entryID, result: .failure(error))
+                            throw error
+                        }
+                    }
+                    var entry = Entry(id: entryID, task: task)
+                    entry.waiters[waiterID] = continuation
+                    entries[url] = entry
+                }
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(waiterID, for: url)
+            }
+        }
+    }
+
+    private func complete(url: URL, entryID: UUID, result: Result<Data, Error>) {
+        guard let existing = entries[url], existing.id == entryID else {
+            return
+        }
+        entries.removeValue(forKey: url)
+
+        for continuation in existing.waiters.values {
+            continuation.resume(with: result)
+        }
+    }
+
+    private func cancelWaiter(_ waiterID: UUID, for url: URL) {
+        guard var entry = entries[url],
+              let continuation = entry.waiters.removeValue(forKey: waiterID) else {
+            return
         }
 
-        let task = Task.detached(priority: .utility) {
-            try await loader()
+        if entry.waiters.isEmpty {
+            entries.removeValue(forKey: url)
+            entry.task.cancel()
+        } else {
+            entries[url] = entry
         }
-        dataTasks[url] = task
 
-        do {
-            let data = try await task.value
-            dataTasks[url] = nil
-            return data
-        } catch {
-            dataTasks[url] = nil
-            throw error
-        }
+        continuation.resume(throwing: CancellationError())
     }
 }
 
@@ -195,8 +250,7 @@ final class HitomiService: @unchecked Sendable {
     private let ggState = GGState()
     private let imageCache = NSCache<NSURL, UIImage>()
     private let imageDataCache = NSCache<NSURL, NSData>()
-    private let retainedImageLock = NSLock()
-    private var retainedImageCache: [URL: UIImage] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
 
     private let protocolPrefix = "https:"
     private let domain = "ltn.gold-usergeneratedcontent.net"
@@ -210,11 +264,21 @@ final class HitomiService: @unchecked Sendable {
 
     private init() {
         let configuration = URLSessionConfiguration.default
-        configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 120
+        configuration.timeoutIntervalForRequest = 25
+        configuration.timeoutIntervalForResource = 45
+        configuration.httpMaximumConnectionsPerHost = 6
         session = URLSession(configuration: configuration)
-        imageCache.totalCostLimit = 256 * 1024 * 1024
-        imageDataCache.totalCostLimit = 256 * 1024 * 1024
+        imageCache.totalCostLimit = 120 * 1024 * 1024
+        imageCache.countLimit = 40
+        imageDataCache.totalCostLimit = 96 * 1024 * 1024
+        imageDataCache.countLimit = 400
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.imageCache.removeAllObjects()
+        }
     }
 
     func search(query: String, sortMode: SortMode) async throws -> [Int] {
@@ -424,32 +488,36 @@ final class HitomiService: @unchecked Sendable {
         return pages
     }
 
+    func refreshReaderPages(for info: GalleryInfo) async throws -> [ReaderPage] {
+        await ggState.invalidate()
+        return try await readerPages(for: info)
+    }
+
     func image(for url: URL) async throws -> UIImage {
+        try Task.checkCancellation()
+
         if let cached = cachedImage(for: url) {
             return cached
         }
 
         let data = try await imageData(for: url)
-        let image = try Self.decodedImage(from: data)
+        try Task.checkCancellation()
 
-        storeImage(image, for: url, cost: data.count)
+        let image = try await Task.detached(priority: .userInitiated) {
+            try Self.decodedImage(from: data)
+        }.value
+
+        storeImage(image, for: url)
         return image
     }
 
     func cachedImage(for url: URL) -> UIImage? {
-        if let retained = retainedImage(for: url) {
-            return retained
-        }
-
-        if let cached = imageCache.object(forKey: url as NSURL) {
-            storeRetainedImage(cached, for: url)
-            return cached
-        }
-
-        return nil
+        imageCache.object(forKey: url as NSURL)
     }
 
     func imageData(for url: URL) async throws -> Data {
+        try Task.checkCancellation()
+
         if url.isFileURL {
             return try Data(contentsOf: url)
         }
@@ -466,47 +534,59 @@ final class HitomiService: @unchecked Sendable {
     }
 
     func clearCachedImages(for urls: [URL]) {
-        retainedImageLock.lock()
-        urls.forEach { retainedImageCache.removeValue(forKey: $0) }
-        retainedImageLock.unlock()
-
         for url in urls {
             imageCache.removeObject(forKey: url as NSURL)
             imageDataCache.removeObject(forKey: url as NSURL)
         }
     }
 
-    func prefetchImageData(for urls: [URL]) async {
+    func prefetchImageData(for urls: [URL], maxConcurrent: Int = 3) async {
         var seen = Set<URL>()
         let uniqueURLs = urls.filter { seen.insert($0).inserted }
         guard !uniqueURLs.isEmpty else {
             return
         }
 
-        for url in uniqueURLs {
-            if Task.isCancelled {
-                return
+        let concurrency = max(1, min(maxConcurrent, uniqueURLs.count))
+        var nextIndex = 0
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<concurrency {
+                guard nextIndex < uniqueURLs.count else { break }
+                let url = uniqueURLs[nextIndex]
+                nextIndex += 1
+                group.addTask { [self] in
+                    guard !Task.isCancelled else { return }
+                    _ = try? await image(for: url)
+                }
             }
 
-            _ = try? await image(for: url)
+            while await group.next() != nil {
+                guard !Task.isCancelled else {
+                    group.cancelAll()
+                    return
+                }
+                guard nextIndex < uniqueURLs.count else { continue }
+                let url = uniqueURLs[nextIndex]
+                nextIndex += 1
+                group.addTask { [self] in
+                    guard !Task.isCancelled else { return }
+                    _ = try? await image(for: url)
+                }
+            }
         }
     }
 
-    private func retainedImage(for url: URL) -> UIImage? {
-        retainedImageLock.lock()
-        defer { retainedImageLock.unlock() }
-        return retainedImageCache[url]
+    private func storeImage(_ image: UIImage, for url: URL) {
+        imageCache.setObject(image, forKey: url as NSURL, cost: Self.bitmapByteCost(of: image))
     }
 
-    private func storeRetainedImage(_ image: UIImage, for url: URL) {
-        retainedImageLock.lock()
-        retainedImageCache[url] = image
-        retainedImageLock.unlock()
-    }
-
-    private func storeImage(_ image: UIImage, for url: URL, cost: Int) {
-        storeRetainedImage(image, for: url)
-        imageCache.setObject(image, forKey: url as NSURL, cost: cost)
+    private static func bitmapByteCost(of image: UIImage) -> Int {
+        if let cgImage = image.cgImage {
+            return max(cgImage.bytesPerRow * cgImage.height, 1)
+        }
+        let pixels = Int(image.size.width * image.scale * image.size.height * image.scale)
+        return max(pixels * 4, 1)
     }
 
     private static func decodedImage(from data: Data) throws -> UIImage {
@@ -519,14 +599,7 @@ final class HitomiService: @unchecked Sendable {
             return image
         }
 
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = image.scale
-        format.opaque = false
-
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        return renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
-        }
+        return image.preparingForDisplay() ?? image
     }
 
     private func getGalleryIDsForQuery(_ query: String, sortMode: SortMode) async throws -> [Int] {

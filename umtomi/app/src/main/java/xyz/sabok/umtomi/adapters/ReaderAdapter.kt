@@ -145,9 +145,9 @@ class ReaderAdapter(
             binding.readerIndex.text = (position+1).toString()
 
             val image = cache!!.getImage(position)
-            val progress = activity.downloader?.progress?.get(galleryID)?.get(position)
+            val progress = activity.downloader?.progress?.get(galleryID)?.getOrNull(position)
 
-            if (progress?.isInfinite() == true && image != null) {
+            if (image != null) {
                 binding.progressGroup.visibility = View.INVISIBLE
                 binding.image.showImage(image.uri)
             } else {

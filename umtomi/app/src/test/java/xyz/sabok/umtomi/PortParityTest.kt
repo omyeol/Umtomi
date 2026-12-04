@@ -27,6 +27,15 @@ class PortParityTest {
     }
 
     @Test
+    fun readerWindowOrderBoundsAndPrioritizesForwardAroundAnchor() {
+        assertEquals(emptyList<Int>(), LastReadPages.readerWindowOrder(0, 0))
+        assertEquals(listOf(10, 11, 9, 12, 8, 13, 14), LastReadPages.readerWindowOrder(50, 10, before = 2, after = 4))
+        assertEquals(listOf(0, 1, 2, 3, 4), LastReadPages.readerWindowOrder(10, -3, before = 2, after = 4))
+        assertEquals(listOf(9, 8, 7), LastReadPages.readerWindowOrder(10, 99, before = 2, after = 4))
+        assertEquals(listOf(5), LastReadPages.readerWindowOrder(10, 5, before = 0, after = 0))
+    }
+
+    @Test
     fun workspaceTabConfigPreservesAllTabsAndBarMinimum() {
         val sanitized = WorkspaceTabConfig.sanitizeOrder(listOf("BOOKSHELF", "INVALID", "SEARCH", "BOOKSHELF"))
         assertEquals(WorkspaceTab.entries.size, sanitized.size)

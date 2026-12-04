@@ -92,21 +92,34 @@ class ReaderActivity : BaseActivity() {
 
     private var isScroll = true
     private var isFullscreen = false
+    private var lastWindowGalleryID = 0
+    private var lastWindowAnchor = -1
 
     private lateinit var cache: Cache
     var downloader: DownloadService? = null
     private fun aroundResumePrefetch() =
         Preferences["port_resume_prefetch", "around_resume_page"] != "from_beginning"
 
+    private fun requestWindowLoad(id: Int, anchorPage: Int, force: Boolean = false) {
+        if (id <= 0) return
+        val boundedAnchor = anchorPage.coerceAtLeast(0)
+        if (!force && lastWindowGalleryID == id && lastWindowAnchor == boundedAnchor) return
+        lastWindowGalleryID = id
+        lastWindowAnchor = boundedAnchor
+        DownloadService.loadWindow(this, id, boundedAnchor)
+    }
+
     private val conn = object: ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             downloader = (service as DownloadService.Binder).service.also {
                 it.priority = 0
 
-                if (!it.progress.containsKey(galleryID)) {
-                    val anchor = if (aroundResumePrefetch()) (pendingResumeTarget ?: LastReadPages.get(this@ReaderActivity, galleryID) ?: 0) else 0
-                    DownloadService.download(this@ReaderActivity, galleryID, true, anchorPage = anchor)
+                val anchor = if (awaitingResumeDecision) {
+                    if (aroundResumePrefetch()) (pendingResumeTarget ?: LastReadPages.get(this@ReaderActivity, galleryID) ?: 0) else 0
+                } else {
+                    (currentPage - 1).coerceAtLeast(0)
                 }
+                requestWindowLoad(galleryID, anchor, force = true)
             }
         }
 
@@ -242,8 +255,8 @@ class ReaderActivity : BaseActivity() {
             animateDownloadFAB(DownloadManager.getInstance(this).getDownloadFolder(id) != null)
             menu?.findItem(R.id.reader_menu_favorite)?.icon = AnimatedVectorDrawableCompat.create(this, R.drawable.avd_star)
             LocalDiagnostics.setCustomKey("GalleryID", id)
-            val anchor = if (aroundResumePrefetch()) (persistedLastPage ?: openTabPage) else 0
-            DownloadService.download(this, id, true, anchorPage = anchor)
+            val anchor = if (wasAlreadyOpen) savedPage else if (aroundResumePrefetch()) (persistedLastPage ?: 0) else 0
+            requestWindowLoad(id, anchor, force = true)
         }
         tabs.open(id)
         val info = cache.metadata.galleryInfo
@@ -265,6 +278,8 @@ class ReaderActivity : BaseActivity() {
 
         if (shouldPromptResume && persistedLastPage != null) {
             promptResume(id, persistedLastPage)
+        } else if (downloader != null) {
+            requestWindowLoad(id, savedPage)
         }
     }
 
@@ -283,6 +298,7 @@ class ReaderActivity : BaseActivity() {
                     currentPage = 1
                     jumpToPage(0)
                     updatePageControls()
+                    requestWindowLoad(id, 0, force = true)
                 }
             }
             .setPositiveButton(R.string.port_yes) { _, _ ->
@@ -297,9 +313,7 @@ class ReaderActivity : BaseActivity() {
                 } else {
                     pendingResumeTarget = savedPage
                 }
-                if (aroundResumePrefetch()) {
-                    DownloadService.reprioritize(this, id, savedPage)
-                }
+                requestWindowLoad(id, savedPage, force = true)
             }
             .show()
     }
@@ -391,7 +405,11 @@ class ReaderActivity : BaseActivity() {
     private fun jumpToPage(index: Int) {
         val count = binding.recyclerview.adapter?.itemCount ?: 0
         if (count == 0) return
-        (binding.recyclerview.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(index.coerceIn(0, count - 1), 0)
+        val target = index.coerceIn(0, count - 1)
+        (binding.recyclerview.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(target, 0)
+        if (!awaitingResumeDecision) {
+            requestWindowLoad(galleryID, target)
+        }
     }
 
     private fun showReaderTools() {
@@ -438,6 +456,9 @@ class ReaderActivity : BaseActivity() {
 
     private fun closeTab(id: Int) {
         if (id == galleryID) tabs.setPage(id, (currentPage - 1).coerceAtLeast(0))
+        if (DownloadManager.getInstance(this).getDownloadFolder(id) == null) {
+            DownloadService.cancel(this, id)
+        }
         val next = tabs.close(id)
         if (next == 0) {
             finish()
@@ -695,6 +716,7 @@ class ReaderActivity : BaseActivity() {
                     if (!awaitingResumeDecision && pendingResumeTarget == null) {
                         tabs.setPage(galleryID, currentPage - 1)
                         LastReadPages.set(this@ReaderActivity, galleryID, currentPage - 1)
+                        requestWindowLoad(galleryID, currentPage - 1)
                     }
                     updatePageControls()
                     menu?.findItem(R.id.reader_menu_page_indicator)?.title = "$currentPage/${recyclerView.adapter!!.itemCount}"
@@ -728,7 +750,11 @@ class ReaderActivity : BaseActivity() {
             setImageResource(R.drawable.refresh)
             setOnClickListener {
                 failedGalleryIDs.remove(galleryID)
-                DownloadService.download(context, galleryID)
+                if (DownloadManager.getInstance(context).getDownloadFolder(galleryID) != null) {
+                    DownloadService.download(context, galleryID, true, anchorPage = (currentPage - 1).coerceAtLeast(0))
+                } else {
+                    requestWindowLoad(galleryID, (currentPage - 1).coerceAtLeast(0), force = true)
+                }
             }
         }
 

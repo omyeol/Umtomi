@@ -15,8 +15,8 @@ android {
         applicationId = "xyz.sabok.umtomi"
         minSdk = 21
         targetSdk = 35
-        versionCode = 107
-        versionName = "5.15.7"
+        versionCode = 108
+        versionName = "5.15.8"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
     }

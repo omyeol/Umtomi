@@ -35,6 +35,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Response
@@ -46,7 +48,9 @@ import xyz.sabok.umtomi.util.*
 import xyz.sabok.umtomi.util.downloader.Cache
 import xyz.sabok.umtomi.util.downloader.DownloadManager
 import java.io.IOException
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.log10
 
@@ -170,6 +174,7 @@ class DownloadService : Service() {
 
     private val interceptor: UmtomiInterceptor = { chain ->
         val request = chain.request()
+        if (chain.call().isCanceled) throw IOException("Canceled")
 
         var response = kotlin.runCatching {
             chain.proceed(request)
@@ -177,14 +182,26 @@ class DownloadService : Service() {
         var limit = 10
 
         while (response?.isSuccessful != true) {
-            if (response?.code() == 503) {
+            if (chain.call().isCanceled) {
+                response?.close()
+                throw IOException("Canceled")
+            }
+            val code = response?.code()
+            response?.close()
+            if (code == 503) {
                 Thread.sleep(200)
             } else if (--limit < 0)
                 break
 
+            if (chain.call().isCanceled) throw IOException("Canceled")
             response = kotlin.runCatching {
                 chain.proceed(request)
             }.getOrNull()
+        }
+
+        if (chain.call().isCanceled) {
+            response?.close()
+            throw IOException("Canceled")
         }
 
         if (response == null)
@@ -211,6 +228,13 @@ class DownloadService : Service() {
     */
     val progress = ConcurrentHashMap<Int, MutableList<Float>>()
     var priority = 0
+    private val fullDownloadGalleries = Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
+    private val windowMutex = Mutex()
+    private val windowGeneration = AtomicLong(0L)
+
+    private fun isOfflineDownload(galleryID: Int): Boolean =
+        fullDownloadGalleries.contains(galleryID) ||
+            DownloadManager.getInstance(this).getDownloadFolder(galleryID) != null
 
     fun isCompleted(galleryID: Int) = progress[galleryID]?.toList()?.all { it == Float.POSITIVE_INFINITY } == true
 
@@ -246,6 +270,7 @@ class DownloadService : Service() {
                         )
                             Cache.getInstance(this@DownloadService, galleryID).moveToDownload()
 
+                        fullDownloadGalleries.remove(galleryID)
                         startId?.let { stopSelf(it) }
                     }
                 }.onFailure {
@@ -270,6 +295,7 @@ class DownloadService : Service() {
         }
 
         progress.clear()
+        fullDownloadGalleries.clear()
         notification.clear()
         notificationManager.cancelAll()
 
@@ -291,6 +317,7 @@ class DownloadService : Service() {
         }
 
         progress.remove(galleryID)
+        fullDownloadGalleries.remove(galleryID)
         notification.remove(galleryID)
         notificationManager.cancel(galleryID)
 
@@ -306,6 +333,7 @@ class DownloadService : Service() {
     }
 
     fun download(galleryID: Int, priority: Boolean = false, startId: Int? = null, anchorPage: Int = 0): Job = CoroutineScope(Dispatchers.IO).launch {
+        fullDownloadGalleries.add(galleryID)
         if (DownloadManager.getInstance(this@DownloadService).isDownloading(galleryID))
             return@launch
 
@@ -338,6 +366,7 @@ class DownloadService : Service() {
             if (DownloadManager.getInstance(this@DownloadService).getDownloadFolder(galleryID) != null)
                 Cache.getInstance(this@DownloadService, galleryID).moveToDownload()
 
+            fullDownloadGalleries.remove(galleryID)
             notificationManager.cancel(galleryID)
             startId?.let { stopSelf(it) }
             return@launch
@@ -346,20 +375,154 @@ class DownloadService : Service() {
         notification[galleryID]?.setContentTitle(galleryInfo.title.ellipsize(32))
         notify(galleryID)
 
-        val queued = mutableSetOf<Int>()
+        val queuedOffline = mutableSetOf<Int>()
 
         if (priority) {
             client.dispatcher().queuedCalls().forEach {
                 val queuedID = (it.request().tag() as? Tag)?.galleryID ?: return@forEach
+                if (queuedID == galleryID) return@forEach
 
-                if (queued.add(queuedID))
-                    cancel(queuedID)
+                if (isOfflineDownload(queuedID)) {
+                    if (queuedOffline.add(queuedID))
+                        cancel(queuedID)
+                } else {
+                    it.cancel()
+                }
             }
         }
 
         enqueuePages(galleryID, galleryInfo.getRequestBuilders(), startId, anchorPage)
 
-        queued.forEach { download(it) }
+        queuedOffline.forEach { download(it) }
+    }
+
+    /**
+     * Windowed reader loader: for non-offline reader tabs, loads only [anchorPage - before .. anchorPage + after]
+     * around the currently viewed page, cancels out-of-window calls and inactive transient tabs, and keeps
+     * in-window active downloads running without thrashing. Explicit offline downloads continue downloading in full.
+     */
+    fun loadWindow(
+        galleryID: Int,
+        anchorPage: Int,
+        startId: Int? = null,
+        before: Int = DEFAULT_WINDOW_BEFORE,
+        after: Int = DEFAULT_WINDOW_AFTER,
+    ): Job {
+        val generation = windowGeneration.incrementAndGet()
+        return CoroutineScope(Dispatchers.IO).launch {
+            windowMutex.withLock {
+                if (windowGeneration.get() != generation) {
+                    startId?.let { stopSelf(it) }
+                    return@withLock
+                }
+
+                if (isOfflineDownload(galleryID)) {
+                    if (progress[galleryID] == null) {
+                        download(galleryID, priority = true, startId = startId, anchorPage = anchorPage)
+                    } else {
+                        reprioritize(galleryID, anchorPage, startId)
+                    }
+                    return@withLock
+                }
+
+                // Cancel queued/running calls from other inactive transient reader tabs so multiple open tabs
+                // never flood OkHttp's connection pool or stall the currently viewed page.
+                val pausedOffline = mutableSetOf<Int>()
+                val cancelOtherTransient: (Call) -> Unit = { call ->
+                    val tag = call.request().tag() as? Tag
+                    if (tag != null && tag.galleryID != galleryID && !isOfflineDownload(tag.galleryID)) {
+                        call.cancel()
+                        notification.remove(tag.galleryID)
+                        notificationManager.cancel(tag.galleryID)
+                    }
+                }
+                client.dispatcher().queuedCalls().forEach { call ->
+                    val tag = call.request().tag() as? Tag ?: return@forEach
+                    if (tag.galleryID == galleryID) return@forEach
+                    if (isOfflineDownload(tag.galleryID)) {
+                        if (pausedOffline.add(tag.galleryID)) {
+                            cancel(tag.galleryID)
+                        }
+                    } else {
+                        cancelOtherTransient(call)
+                    }
+                }
+                client.dispatcher().runningCalls().forEach(cancelOtherTransient)
+
+                cleanCache(this@DownloadService)
+
+                val cache = Cache.getInstance(this@DownloadService, galleryID)
+                val galleryInfo = cache.getGalleryInfo()
+
+                if (windowGeneration.get() != generation) {
+                    pausedOffline.forEach { download(it) }
+                    startId?.let { stopSelf(it) }
+                    return@withLock
+                }
+
+                if (galleryInfo == null) {
+                    delete(galleryID)
+                    progress[galleryID] = mutableListOf()
+                    pausedOffline.forEach { download(it) }
+                    return@withLock
+                }
+
+                histories.add(galleryID)
+
+                val existingProgress = progress[galleryID]
+                if (existingProgress == null || existingProgress.size != galleryInfo.files.size) {
+                    val fresh = MutableList(galleryInfo.files.size) { 0F }
+                    cache.metadata.imageList?.forEachIndexed { index, image ->
+                        if (index < fresh.size && image != null) {
+                            fresh[index] = Float.POSITIVE_INFINITY
+                        }
+                    }
+                    progress[galleryID] = fresh
+                }
+
+                if (isCompleted(galleryID)) {
+                    notificationManager.cancel(galleryID)
+                    pausedOffline.forEach { download(it) }
+                    startId?.let { stopSelf(it) }
+                    return@withLock
+                }
+
+                val windowOrder = LastReadPages.readerWindowOrder(galleryInfo.files.size, anchorPage, before, after)
+                val windowSet = windowOrder.toHashSet()
+                val activeIndices = mutableSetOf<Int>()
+
+                val filterOwnCalls: (Call) -> Unit = { call ->
+                    val tag = call.request().tag() as? Tag
+                    if (tag != null && tag.galleryID == galleryID) {
+                        if (tag.index !in windowSet) {
+                            call.cancel()
+                        } else if (!call.isCanceled) {
+                            activeIndices.add(tag.index)
+                        }
+                    }
+                }
+                client.dispatcher().queuedCalls().forEach(filterOwnCalls)
+                client.dispatcher().runningCalls().forEach(filterOwnCalls)
+
+                val missingIndices = windowOrder.filter { index ->
+                    progress[galleryID]?.getOrNull(index)?.isInfinite() != true && index !in activeIndices
+                }
+
+                if (missingIndices.isNotEmpty()) {
+                    val requests = galleryInfo.getRequestBuilders()
+                    if (windowGeneration.get() == generation) {
+                        for (index in missingIndices) {
+                            if (index in requests.indices && progress[galleryID]?.getOrNull(index)?.isInfinite() != true) {
+                                val request = requests[index].tag(Tag(galleryID, index, startId)).build()
+                                client.newCall(request).enqueue(callback)
+                            }
+                        }
+                    }
+                }
+
+                pausedOffline.forEach { download(it) }
+            }
+        }
     }
 
     private fun enqueuePages(
@@ -370,7 +533,7 @@ class DownloadService : Service() {
     ) {
         val order = if (anchorPage > 0) LastReadPages.readerLoadOrder(requests.size, anchorPage) else requests.indices.toList()
         for (index in order) {
-            if (progress[galleryID]?.get(index)?.isInfinite() == false) {
+            if (progress[galleryID]?.getOrNull(index)?.isInfinite() == false) {
                 val request = requests[index].tag(Tag(galleryID, index, startId)).build()
                 client.newCall(request).enqueue(callback)
             }
@@ -378,7 +541,7 @@ class DownloadService : Service() {
     }
 
     fun reprioritize(galleryID: Int, anchorPage: Int, startId: Int? = null) = CoroutineScope(Dispatchers.IO).launch {
-        if (anchorPage <= 0 || isCompleted(galleryID)) return@launch
+        if (anchorPage < 0 || isCompleted(galleryID)) return@launch
         val galleryInfo = Cache.getInstance(this@DownloadService, galleryID).getGalleryInfo() ?: return@launch
         client.dispatcher().queuedCalls().filter {
             (it.request().tag() as? Tag)?.galleryID == galleryID
@@ -387,10 +550,18 @@ class DownloadService : Service() {
             (it.request().tag() as? Tag)?.galleryID == galleryID
         }.forEach { it.cancel() }
         if (progress[galleryID] == null) {
-            download(galleryID, priority = true, startId = startId, anchorPage = anchorPage)
+            if (isOfflineDownload(galleryID)) {
+                download(galleryID, priority = true, startId = startId, anchorPage = anchorPage)
+            } else {
+                loadWindow(galleryID, anchorPage, startId)
+            }
             return@launch
         }
-        enqueuePages(galleryID, galleryInfo.getRequestBuilders(), startId, anchorPage)
+        if (isOfflineDownload(galleryID)) {
+            enqueuePages(galleryID, galleryInfo.getRequestBuilders(), startId, anchorPage)
+        } else {
+            loadWindow(galleryID, anchorPage, startId)
+        }
     }
     //endregion
 
@@ -401,9 +572,13 @@ class DownloadService : Service() {
         const val KEY_ANCHOR = "ANCHOR"     // Int
 
         const val COMMAND_DOWNLOAD = "DOWNLOAD"
+        const val COMMAND_LOAD_WINDOW = "LOAD_WINDOW"
         const val COMMAND_CANCEL = "CANCEL"
         const val COMMAND_DELETE = "DELETE"
         const val COMMAND_REPRIORITIZE = "REPRIORITIZE"
+
+        const val DEFAULT_WINDOW_BEFORE = 4
+        const val DEFAULT_WINDOW_AFTER = 8
 
         private fun command(context: Context, extras: Intent.() -> Unit) {
             ContextCompat.startForegroundService(context, Intent(context, DownloadService::class.java).apply(extras))
@@ -415,6 +590,14 @@ class DownloadService : Service() {
                 putExtra(KEY_PRIORITY, priority)
                 putExtra(KEY_ID, galleryID)
                 putExtra(KEY_ANCHOR, anchorPage)
+            }
+        }
+
+        fun loadWindow(context: Context, galleryID: Int, anchorPage: Int) {
+            command(context) {
+                putExtra(KEY_COMMAND, COMMAND_LOAD_WINDOW)
+                putExtra(KEY_ID, galleryID)
+                putExtra(KEY_ANCHOR, anchorPage.coerceAtLeast(0))
             }
         }
 
@@ -451,6 +634,9 @@ class DownloadService : Service() {
         when (intent?.getStringExtra(KEY_COMMAND)) {
             COMMAND_DOWNLOAD -> intent.getIntExtra(KEY_ID, -1).let { if (it > 0)
                 download(it, intent.getBooleanExtra(KEY_PRIORITY, false), startId, intent.getIntExtra(KEY_ANCHOR, 0))
+            }
+            COMMAND_LOAD_WINDOW -> intent.getIntExtra(KEY_ID, -1).let { if (it > 0)
+                loadWindow(it, intent.getIntExtra(KEY_ANCHOR, 0), startId)
             }
             COMMAND_REPRIORITIZE -> intent.getIntExtra(KEY_ID, -1).let { if (it > 0)
                 reprioritize(it, intent.getIntExtra(KEY_ANCHOR, 0), startId)

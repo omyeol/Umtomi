@@ -45,6 +45,7 @@ final class AppStore: ObservableObject {
     private var favoriteSummariesByID: [Int: GallerySummary] = [:]
     private var favoriteAutoMatchCacheByFolder: [UUID: FavoriteAutoMatchCacheEntry] = [:]
     private var loadingReaderTabIDs: Set<UUID> = []
+    private var lastReaderURLRefreshByTab: [UUID: Date] = [:]
 
     private struct FavoriteAutoMatchCacheEntry: Codable {
         let query: String
@@ -674,10 +675,17 @@ final class AppStore: ObservableObject {
     }
 
     func selectReaderTab(_ tabID: UUID) {
-        guard readerTabs.contains(where: { $0.id == tabID }) else {
+        guard let session = readerTab(id: tabID) else {
             return
         }
 
+        if !session.pages.isEmpty {
+            let targetPage = min(max(session.selectedPage, 0), session.pages.count - 1)
+            updateReaderTab(tabID) { mutableSession in
+                mutableSession.scrollPosition = targetPage
+                mutableSession.prefetchAnchorPage = targetPage
+            }
+        }
         selectedReaderTabID = tabID
     }
 
@@ -687,10 +695,13 @@ final class AppStore: ObservableObject {
         }
 
         let closingSession = readerTabs[closingIndex]
-        service.clearCachedImages(for: closingSession.pages.map(\.url))
-
         readerTabs.remove(at: closingIndex)
         loadingReaderTabIDs.remove(tabID)
+        lastReaderURLRefreshByTab.removeValue(forKey: tabID)
+
+        let remainingURLs = Set(readerTabs.flatMap { $0.pages.map(\.url) })
+        let removableURLs = closingSession.pages.map(\.url).filter { !remainingURLs.contains($0) }
+        service.clearCachedImages(for: removableURLs)
 
         if readerTabs.isEmpty {
             selectedReaderTabID = nil
@@ -700,7 +711,7 @@ final class AppStore: ObservableObject {
 
         if selectedReaderTabID == tabID {
             let fallbackIndex = min(closingIndex, readerTabs.count - 1)
-            selectedReaderTabID = readerTabs[fallbackIndex].id
+            selectReaderTab(readerTabs[fallbackIndex].id)
         }
     }
 
@@ -874,7 +885,7 @@ final class AppStore: ObservableObject {
         persistLastReadPages()
     }
 
-    func ensureReaderTabLoaded(_ tabID: UUID) async {
+    func ensureReaderTabLoaded(_ tabID: UUID, forceRetry: Bool = false) async {
         guard loadingReaderTabIDs.insert(tabID).inserted else {
             return
         }
@@ -885,7 +896,7 @@ final class AppStore: ObservableObject {
             return
         }
 
-        if !initialSession.pages.isEmpty || initialSession.errorMessage != nil {
+        if !initialSession.pages.isEmpty && !forceRetry {
             return
         }
 
@@ -940,6 +951,14 @@ final class AppStore: ObservableObject {
             }
 
             await recordHistory(initialSession.galleryID)
+        } catch is CancellationError {
+            updateReaderTab(tabID) { session in
+                session.isLoading = false
+            }
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            updateReaderTab(tabID) { session in
+                session.isLoading = false
+            }
         } catch {
             updateReaderTab(tabID) { session in
                 session.isLoading = false
@@ -988,6 +1007,7 @@ final class AppStore: ObservableObject {
         let boundedPage = min(max(page, 0), session.pages.count - 1)
         updateReaderTab(tabID) { mutableSession in
             mutableSession.selectedPage = boundedPage
+            mutableSession.prefetchAnchorPage = boundedPage
         }
         updateLastReadPage(boundedPage, for: session.galleryID)
     }
@@ -998,26 +1018,62 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func readerPrefetchPageOrder(for tabID: UUID) -> [Int] {
+    func readerActiveAnchor(for tabID: UUID) -> Int {
         guard let session = readerTab(id: tabID), !session.pages.isEmpty else {
-            return []
+            return 0
         }
 
-        switch settings.resumePrefetchMode {
-        case .fromBeginning:
-            return Array(session.pages.indices)
-        case .aroundResumePage:
-            let anchor = min(max(session.prefetchAnchorPage, 0), session.pages.count - 1)
-            return Self.readerLoadOrder(pageCount: session.pages.count, anchor: anchor)
+        if session.isResumePromptPresented {
+            let resumeAnchor = settings.resumePrefetchMode == .aroundResumePage ? (session.resumePage ?? 0) : 0
+            return min(max(resumeAnchor, 0), session.pages.count - 1)
         }
+
+        return min(max(session.selectedPage, 0), session.pages.count - 1)
     }
 
-    func readerPrefetchURLs(for tabID: UUID) -> [URL] {
+    func readerPrefetchPageOrder(for tabID: UUID, before: Int = 4, after: Int = 8) -> [Int] {
         guard let session = readerTab(id: tabID), !session.pages.isEmpty else {
             return []
         }
 
-        return readerPrefetchPageOrder(for: tabID).map { session.pages[$0].url }
+        let anchor = readerActiveAnchor(for: tabID)
+        return Self.readerWindowOrder(pageCount: session.pages.count, anchor: anchor, before: before, after: after)
+    }
+
+    func readerPrefetchURLs(for tabID: UUID, before: Int = 4, after: Int = 8) -> [URL] {
+        guard let session = readerTab(id: tabID), !session.pages.isEmpty else {
+            return []
+        }
+
+        return readerPrefetchPageOrder(for: tabID, before: before, after: after).map { session.pages[$0].url }
+    }
+
+    func refreshReaderTabURLIfNeeded(_ tabID: UUID, pageIndex: Int) async -> URL? {
+        guard let session = readerTab(id: tabID),
+              session.pages.indices.contains(pageIndex),
+              !session.pages[pageIndex].url.isFileURL,
+              let info = session.info ?? session.seedInfo else {
+            return nil
+        }
+
+        if let lastRefresh = lastReaderURLRefreshByTab[tabID], Date().timeIntervalSince(lastRefresh) < 30 {
+            return session.pages[pageIndex].url
+        }
+
+        lastReaderURLRefreshByTab[tabID] = Date()
+
+        do {
+            let refreshedPages = try await service.refreshReaderPages(for: info)
+            guard refreshedPages.count == session.pages.count else {
+                return nil
+            }
+            updateReaderTab(tabID) { mutableSession in
+                mutableSession.pages = refreshedPages
+            }
+            return refreshedPages[pageIndex].url
+        } catch {
+            return nil
+        }
     }
 
     func artistSearchQuery(for artistName: String) -> String {
@@ -1704,6 +1760,42 @@ final class AppStore: ObservableObject {
             let nextIndex = boundedAnchor + distance
             if nextIndex < pageCount {
                 indices.append(nextIndex)
+            }
+
+            distance += 1
+        }
+
+        return indices
+    }
+
+    nonisolated static func readerWindowOrder(
+        pageCount: Int,
+        anchor: Int,
+        before: Int = 4,
+        after: Int = 8
+    ) -> [Int] {
+        guard pageCount > 0 else {
+            return []
+        }
+
+        let boundedAnchor = min(max(anchor, 0), pageCount - 1)
+        let lower = max(boundedAnchor - max(before, 0), 0)
+        let upper = min(boundedAnchor + max(after, 0), pageCount - 1)
+        let windowCount = upper - lower + 1
+
+        var indices: [Int] = [boundedAnchor]
+        indices.reserveCapacity(windowCount)
+
+        var distance = 1
+        while indices.count < windowCount {
+            let nextIndex = boundedAnchor + distance
+            if nextIndex <= upper {
+                indices.append(nextIndex)
+            }
+
+            let previousIndex = boundedAnchor - distance
+            if previousIndex >= lower {
+                indices.append(previousIndex)
             }
 
             distance += 1
